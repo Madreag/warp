@@ -11,6 +11,7 @@ use crate::terminal::model::ObfuscateSecrets;
 use crate::terminal::TerminalModel;
 use crate::terminal::{event_listener::ChannelEventListener, model::block::SerializedBlock};
 use crate::themes::default_themes::dark_theme;
+use base64::{engine::general_purpose, Engine as _};
 use serde_json::Value;
 use session_sharing_protocol::common::{Scrollback, ScrollbackBlock};
 use std::sync::Arc;
@@ -153,6 +154,39 @@ fn test_scrollback_round_trip() {
 }
 
 #[test]
+fn test_scrollback_round_trip_uses_more_compact_encoding() {
+    let channel_event_proxy = ChannelEventListener::new_for_test();
+    let mut model = TerminalModel::mock(None, Some(channel_event_proxy));
+    let ansi_heavy_output = (0..2048)
+        .map(|i| {
+            format!("\x1b[31magent line {i:04}\x1b[0m with enough output to exercise encoding\n")
+        })
+        .collect::<String>();
+
+    model.simulate_block("agent", &ansi_heavy_output);
+
+    let completed_block = model.block_list().block_at(1.into()).unwrap();
+    let expected: SerializedBlock = completed_block.into();
+    let legacy_raw = serde_json::to_vec(&expected).expect("serialize legacy scrollback json");
+
+    let scrollback = SharedSessionScrollbackType::All.to_scrollback(&model);
+
+    assert!(scrollback.num_bytes().as_u64() > 0);
+    assert!(
+        scrollback.blocks[0].raw.len() < legacy_raw.len() / 2,
+        "base64 raw len {} should be materially smaller than legacy int-array len {}",
+        scrollback.blocks[0].raw.len(),
+        legacy_raw.len()
+    );
+
+    let decoded = decode_scrollback(&scrollback);
+
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].stylized_command, expected.stylized_command);
+    assert_eq!(decoded[0].stylized_output, expected.stylized_output);
+}
+
+#[test]
 fn test_scrollback_serialization() {
     let channel_event_proxy = ChannelEventListener::new_for_test();
     let mut model = TerminalModel::mock(None, Some(channel_event_proxy));
@@ -166,59 +200,30 @@ fn test_scrollback_serialization() {
         .expect("expected first scrollback block");
     let json: Value = serde_json::from_slice(&first_block.raw).expect("valid scrollback json");
 
-    // Capture the expected bytes from the model so we can assert exact JSON array contents.
+    // Capture the expected bytes from the model so we can assert exact base64 JSON contents.
     let completed_block = model.block_list().block_at(1.into()).unwrap();
     let expected: SerializedBlock = completed_block.into();
 
-    let expected_command: Vec<Value> = expected
-        .stylized_command
-        .iter()
-        .map(|&b| Value::from(b))
-        .collect();
-    let expected_output: Vec<Value> = expected
-        .stylized_output
-        .iter()
-        .map(|&b| Value::from(b))
-        .collect();
+    let expected_command = general_purpose::STANDARD.encode(&expected.stylized_command);
+    let expected_output = general_purpose::STANDARD.encode(&expected.stylized_output);
 
     assert_eq!(
         json.get("stylized_command"),
-        Some(&Value::Array(expected_command)),
+        Some(&Value::String(expected_command)),
     );
     assert_eq!(
         json.get("stylized_output"),
-        Some(&Value::Array(expected_output)),
+        Some(&Value::String(expected_output)),
     );
 }
 
 #[test]
-fn test_scrollback_deserialization() {
-    let raw = serde_json::json!({
-        "id": "00000000-0000-0000-0000-000000000000",
-        "stylized_command": [104, 101, 108, 108, 111],
-        "stylized_output": [119, 111, 114, 108, 100],
-        "pwd": null,
-        "git_head": null,
-        "virtual_env": null,
-        "conda_env": null,
-        "node_version": null,
-        "exit_code": 0,
-        "did_execute": true,
-        "completed_ts": null,
-        "start_ts": null,
-        "ps1": null,
-        "rprompt": null,
-        "honor_ps1": false,
-        "is_background": false,
-        "session_id": null,
-        "shell_host": null,
-        "prompt_snapshot": null,
-        "ai_metadata": null
-    });
+fn test_decode_scrollback_accepts_legacy_integer_array_format() {
+    let legacy_block = SerializedBlock::new_for_test("hello".into(), "world".into());
 
     let scrollback = Scrollback {
         blocks: vec![ScrollbackBlock {
-            raw: serde_json::to_vec(&raw).expect("serialize scrollback json"),
+            raw: serde_json::to_vec(&legacy_block).expect("serialize legacy scrollback json"),
         }],
         is_alt_screen_active: false,
     };
@@ -226,8 +231,8 @@ fn test_scrollback_deserialization() {
     let decoded = decode_scrollback(&scrollback);
 
     assert_eq!(decoded.len(), 1);
-    assert_eq!(decoded[0].stylized_command, b"hello");
-    assert_eq!(decoded[0].stylized_output, b"world");
+    assert_eq!(decoded[0].stylized_command, legacy_block.stylized_command);
+    assert_eq!(decoded[0].stylized_output, legacy_block.stylized_output);
 }
 
 #[test]
